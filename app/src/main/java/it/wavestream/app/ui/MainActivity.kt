@@ -721,7 +721,11 @@ private fun MainActivityScreen(
                     startActivityWithTransition(Intent(context, SettingsActivity::class.java))
                 },
                 onProfileClick = { 
-                    startActivityWithTransition(Intent(context, it.wavestream.app.ui.profile.ProfileSelectionActivity::class.java))
+                    startActivityWithTransition(
+                        Intent(context, it.wavestream.app.ui.profile.ProfileSelectionActivity::class.java).apply {
+                            putExtra("skip_auto_login", true)
+                        }
+                    )
                 },
                 onSearchClick = {
                     startActivityWithTransition(Intent(context, SearchActivity::class.java))

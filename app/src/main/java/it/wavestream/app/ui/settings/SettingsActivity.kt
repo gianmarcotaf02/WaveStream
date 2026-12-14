@@ -1814,6 +1814,7 @@ private fun PlaylistEditDialog(
 private fun PreferencesSettings(userPreferences: UserPreferences) {
     val coroutineScope = rememberCoroutineScope()
     var liveLayoutMode by remember { mutableStateOf("grid") }
+    val autoStartMode by userPreferences.getAutoStartModeFlow().collectAsState(initial = "none")
     
     // Load current settings
     LaunchedEffect(Unit) {
@@ -1822,6 +1823,16 @@ private fun PreferencesSettings(userPreferences: UserPreferences) {
     
     SettingsSection {
         Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            SettingsSwitch(
+                label = "Accesso automatico (salta selezione profilo)",
+                checked = autoStartMode == "last",
+                onCheckedChange = { enabled ->
+                    coroutineScope.launch {
+                        userPreferences.setAutoStartMode(if (enabled) "last" else "none")
+                    }
+                }
+            )
+
             // Live TV Layout
             SettingsDropdown(
                 label = "Visualizzazione Canali Live",

@@ -254,11 +254,16 @@ class ProfileSelectionActivity : ComponentActivity() {
             profiles = profileDao.getAllProfiles().first()
         }
 
-        // Auto-start with last profile if enabled
+        // Auto-start with last profile if enabled (unless user explicitly opened profile switcher)
+        val skipAutoLogin = intent.getBooleanExtra("skip_auto_login", false)
         val autoStartMode = userPreferences.getAutoStartMode()
-        if (autoStartMode == "last" && lastProfileId != null && lastProfileId > 0) {
-            val profile = profileDao.getProfileById(lastProfileId)
-            if (profile != null) {
+        if (!skipAutoLogin && autoStartMode == "last") {
+            val welcomeShown = userPreferences.isWelcomeShown()
+            val termsAccepted = userPreferences.isTermsAccepted()
+            val profile = lastProfileId?.takeIf { it > 0 }?.let { profileDao.getProfileById(it) }
+                ?: profiles.firstOrNull()
+            if (profile != null && welcomeShown && termsAccepted) {
+                userPreferences.setCurrentProfileId(profile.id)
                 return Startup.AutoStart { goToMain(profile) }
             }
         }
