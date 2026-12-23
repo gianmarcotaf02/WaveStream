@@ -4,6 +4,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
@@ -51,9 +53,19 @@ import it.wavestream.app.data.repository.MediaSegmentRepository
 import it.wavestream.app.data.database.entity.SegmentType
 import it.wavestream.app.data.database.entity.MediaSegment
 import it.wavestream.app.credits.CreditsAudioMonitor
-import it.wavestream.app.credits.CreditsRenderersFactory
 import it.wavestream.app.credits.AudioFingerprintCodec
 import it.wavestream.app.player.CreditsDetector
+import it.wavestream.app.player.engine.AudioOutputDeviceOption
+import it.wavestream.app.player.engine.PlayerBackend
+import it.wavestream.app.player.engine.PlayerStatsSnapshot
+import it.wavestream.app.player.engine.SubtitleTrackOption
+import it.wavestream.app.player.engine.VideoDecoderMode
+import it.wavestream.app.player.engine.WaveAudioConfig
+import it.wavestream.app.player.engine.WaveFrameRateManager
+import it.wavestream.app.player.engine.WaveMpvEngine
+import it.wavestream.app.player.engine.WavePlayerEngine
+import it.wavestream.app.player.engine.WaveSubtitleConfig
+import it.wavestream.app.player.engine.WaveVideoConfig
 import it.wavestream.app.data.database.dao.DownloadedContentDao
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
@@ -90,6 +102,14 @@ class PlayerActivity : ComponentActivity() {
     @Inject lateinit var streamProviderDao: it.wavestream.app.data.database.dao.StreamProviderDao
     
     private lateinit var player: ExoPlayer
+    private lateinit var waveEngine: WavePlayerEngine
+    private var mpvEngine: WaveMpvEngine? = null
+    private val _activeBackend = mutableStateOf(PlayerBackend.MEDIA3_PRO)
+    private val isMpvActive: Boolean get() = _activeBackend.value == PlayerBackend.LIBMPV
+    private val _playerState = mutableStateOf<ExoPlayer?>(null)
+    private var isHotReloading = false
+    private var vodRetryCount = 0
+    private var vodSwFallbackTried = false
     
     // Content data
     private var contentId: Long = 0
@@ -140,6 +160,27 @@ class PlayerActivity : ComponentActivity() {
     private val _playbackSpeed = mutableFloatStateOf(1.0f)
     private val _audioTracks = mutableStateOf<List<AudioTrackInfo>>(emptyList())
     private val _currentAudioTrack = mutableIntStateOf(0)
+    private val _audioConfig = mutableStateOf(WaveAudioConfig())
+    private val _audioFormatSummary = mutableStateOf("")
+    private val _audioOutputDevices = mutableStateOf<List<AudioOutputDeviceOption>>(emptyList())
+    private val _selectedAudioDeviceId = mutableStateOf<Int?>(null)
+    private val _videoConfig = mutableStateOf(WaveVideoConfig())
+    private val _playerStats = mutableStateOf(PlayerStatsSnapshot())
+    private val _subtitleConfig = mutableStateOf(WaveSubtitleConfig())
+    private val _subtitleTracks = mutableStateOf<List<SubtitleTrackOption>>(emptyList())
+    private val _subtitlesDisabled = mutableStateOf(false)
+    private val frameRateManager = WaveFrameRateManager()
+
+    private var audioManagerForCallback: AudioManager? = null
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+            refreshAudioOutputDevices()
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+            refreshAudioOutputDevices()
+        }
+    }
     private val _autoPlayNextEnabled = mutableStateOf(true)
     private val _hasNextEpisode = mutableStateOf(false)
     private val _hasPreviousEpisode = mutableStateOf(false)
@@ -482,6 +523,9 @@ class PlayerActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // Aggancia esplicitamente i tasti volume fisici allo stream media (Android TV / Stick)
+        volumeControlStream = AudioManager.STREAM_MUSIC
+
         // Timer "dormire": la nuova istanza del player prende in carico la scadenza,
         // mantenendo attivo il conto alla rovescia impostato sull'episodio precedente.
         sleepTimerController.bindOnExpire(sleepTimerExpireCallback)
@@ -602,10 +646,8 @@ class PlayerActivity : ComponentActivity() {
                 }
             }
             
-            // Apply volume normalization (async, doesn't block playback start)
-            val volumeLevel = userPreferences.getPlayerVolumeLevel()
-            player.volume = volumeLevel / 100f
-            android.util.Log.d("PlayerActivity", "Applied volume normalization: $volumeLevel%")
+            // Note: il volume iniziale (0..200%, default 100%) e la modalità DSP sono applicati
+            // direttamente da WavePlayerEngine in initPlayer().
             
             // Restore watch progress for VOD
             if (contentType != ContentType.CHANNEL) {
@@ -676,9 +718,10 @@ class PlayerActivity : ComponentActivity() {
                 // Timer "dormire" condiviso: sopravvive al cambio di episodio (prec./succ.)
                 // invece di ripartire da zero a ogni ricomposizione del player.
                 val sleepTimerState by sleepTimerController.state.collectAsState()
+                val activePlayer = _playerState.value ?: player
                 
                 TvPlayerScreen(
-                    player = player,
+                    player = activePlayer,
                     title = _playerTitle.value,
                     subtitle = if (contentType == ContentType.CHANNEL) _liveCategory.value else subtitle,
                     videoQuality = videoQuality,
@@ -714,6 +757,38 @@ class PlayerActivity : ComponentActivity() {
                         resetAutoPlayCounter()
                         selectAudioTrack(it) 
                     },
+                    audioConfig = _audioConfig.value,
+                    audioFormatSummary = _audioFormatSummary.value,
+                    onAudioConfigChange = { newConfig ->
+                        resetAutoPlayCounter()
+                        onAudioConfigChanged(newConfig)
+                    },
+                    audioOutputDevices = _audioOutputDevices.value,
+                    selectedAudioDeviceId = _selectedAudioDeviceId.value,
+                    onAudioOutputDeviceSelect = { option ->
+                        resetAutoPlayCounter()
+                        onAudioOutputDeviceSelected(option)
+                    },
+                    videoConfig = _videoConfig.value,
+                    playerStats = _playerStats.value,
+                    onVideoConfigChange = { newConfig ->
+                        resetAutoPlayCounter()
+                        onVideoConfigChanged(newConfig)
+                    },
+                    subtitleConfig = _subtitleConfig.value,
+                    subtitleTracks = _subtitleTracks.value,
+                    subtitlesDisabled = _subtitlesDisabled.value,
+                    onSubtitleConfigChange = { newConfig ->
+                        resetAutoPlayCounter()
+                        onSubtitleConfigChanged(newConfig)
+                    },
+                    onSubtitleTrackSelect = { track ->
+                        resetAutoPlayCounter()
+                        selectSubtitleTrack(track)
+                    },
+                    activeBackend = _activeBackend.value,
+                    onMpvSurfaceReady = { surface -> mpvEngine?.attachSurface(surface) },
+                    onMpvSurfaceDestroyed = { mpvEngine?.detachSurface() },
                     autoPlayEnabled = _autoPlayNextEnabled.value,
                     hasNextEpisode = hasNextEpisode,
                     hasPreviousEpisode = hasPreviousEpisode,
@@ -767,24 +842,90 @@ class PlayerActivity : ComponentActivity() {
     }
     
     @androidx.annotation.OptIn(UnstableApi::class)
-    private fun initPlayer() {
+    private fun initPlayer(
+        overrideAudio: WaveAudioConfig? = null,
+        overrideVideo: WaveVideoConfig? = null
+    ) {
         val isLive = contentType == ContentType.CHANNEL
 
-        // Optimized buffer: reduce VOD buffer to 30s (from 90s) to save RAM on TV devices
-        // Live TV keeps minimal buffers for low latency
-        val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(
-                // Live: avvio rapido (bufferForPlayback basso = parte subito) ma cuscinetto
-                // massimo alto per assorbire il jitter nei giorni di rete instabile.
-                // minBuffer deve essere >= bufferForPlaybackAfterRebuffer (vincolo ExoPlayer)
-                if (isLive) 3_000 else 15_000,      // minBuffer
-                if (isLive) 20_000 else 30_000,     // maxBuffer (non incide sull'avvio, solo sul margine)
-                if (isLive) 1_000 else 2_500,       // bufferForPlayback (avvio rapido)
-                if (isLive) 3_000 else 5_000        // bufferForPlaybackAfterRebuffer (stabilità post-buco)
-            )
-            .setPrioritizeTimeOverSizeThresholds(true)
-            .setBackBuffer(10_000, true) // Keep last 10s for back-skip without re-downloading
-            .build()
+        // Carica le configurazioni Audio Pro, Video Pro e Sottotitoli Pro prima di costruire motore e LoadControl
+        val initialAudioConfig = overrideAudio ?: runCatching {
+            kotlinx.coroutines.runBlocking(Dispatchers.IO) { userPreferences.getWaveAudioConfig() }
+        }.getOrDefault(WaveAudioConfig())
+        _audioConfig.value = initialAudioConfig
+
+        val initialVideoConfig = overrideVideo ?: runCatching {
+            kotlinx.coroutines.runBlocking(Dispatchers.IO) { userPreferences.getWaveVideoConfig() }
+        }.getOrDefault(WaveVideoConfig())
+        _videoConfig.value = initialVideoConfig
+
+        if (overrideAudio == null && overrideVideo == null) {
+            _subtitleConfig.value = runCatching {
+                kotlinx.coroutines.runBlocking(Dispatchers.IO) { userPreferences.getWaveSubtitleConfig() }
+            }.getOrDefault(WaveSubtitleConfig())
+        }
+
+        _activeBackend.value = initialVideoConfig.backend
+
+        // WavePlayerEngine: sempre creato per esporre i helper e mantenere `player` valido
+        // come fallback sicuro anche quando è attivo libmpv.
+        waveEngine = WavePlayerEngine(
+            context = this,
+            audioBufferSink = creditsAudioMonitor.sink,
+            initialConfig = initialAudioConfig,
+            initialVideoConfig = initialVideoConfig
+        )
+        val loadControl = waveEngine.createLoadControl(isLive, initialVideoConfig.bufferProfile)
+
+        if (initialVideoConfig.backend == PlayerBackend.LIBMPV) {
+            val mpv = WaveMpvEngine(object : WaveMpvEngine.Listener {
+                override fun onStateChanged(isLoading: Boolean, isPlaying: Boolean) {
+                    _isLoading.value = isLoading
+                    _isPlaying.value = isPlaying
+                }
+
+                override fun onProgressChanged(positionMs: Long, durationMs: Long) {
+                    _currentPosition.longValue = positionMs
+                    if (durationMs > 0L) _duration.longValue = durationMs
+                    if (_videoConfig.value.statsForNerdsEnabled) {
+                        mpvEngine?.let { engine ->
+                            _playerStats.value = engine.collectStatsSnapshot(
+                                displayHz = frameRateManager.getCurrentRefreshRate(this@PlayerActivity),
+                                bufferProfile = _videoConfig.value.bufferProfile
+                            )
+                        }
+                    }
+                }
+
+                override fun onTracksChanged(
+                    audioTracks: List<AudioTrackInfo>,
+                    subtitleTracks: List<SubtitleTrackOption>,
+                    audioSummary: String
+                ) {
+                    _audioTracks.value = audioTracks
+                    audioTracks.firstOrNull { it.isSelected }?.let { _currentAudioTrack.intValue = it.index }
+                    _subtitleTracks.value = subtitleTracks
+                    _subtitlesDisabled.value = subtitleTracks.isNotEmpty() && subtitleTracks.none { it.isSelected }
+                    _audioFormatSummary.value = if (audioSummary.isNotBlank()) "mpv · $audioSummary" else "libmpv"
+                }
+
+                override fun onVideoSizeChanged(width: Int, height: Int, fps: Float) {
+                    if (height > 0 && fps > 0f) {
+                        frameRateManager.applyFrameRate(this@PlayerActivity, fps, _videoConfig.value.afrMode)
+                    }
+                }
+
+                override fun onPlaybackEnded() {
+                    onPlaybackEnded()
+                }
+
+                override fun onError(message: String) {
+                    android.widget.Toast.makeText(this@PlayerActivity, message, android.widget.Toast.LENGTH_LONG).show()
+                }
+            })
+            mpv.initialize(this, initialAudioConfig, initialVideoConfig, _subtitleConfig.value)
+            mpvEngine = mpv
+        }
 
         // OkHttp DataSource: connection pooling + keep-alive RIUSATI tra segmenti HLS e
         // cambi canale (zapping più rapido: niente nuovo handshake DNS/TLS a ogni canale),
@@ -838,30 +979,17 @@ class PlayerActivity : ComponentActivity() {
             )
         }
 
-        // Explicit HW decoder configuration for better TV compatibility
-        // Fase 2: factory che aggancia il tee audio al monitor (pass-through, nessun costo
-        // sul thread di playback). Se il dispositivo non supporta i custom AudioProcessor
-        // il sink resta silenzioso e il video detector continua a funzionare da solo.
-        val renderersFactory = CreditsRenderersFactory(this, creditsAudioMonitor.sink)
-            .setEnableDecoderFallback(true)
-            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
-
-        player = ExoPlayer.Builder(this, renderersFactory)
-            .setLoadControl(loadControl)
-            .setMediaSourceFactory(mediaSourceFactory)
-            .setHandleAudioBecomingNoisy(true)
-            // Live catch-up: dopo un buffering il player accelera leggermente (0.98-1.04x)
-            // per tornare al bordo live invece di restare indietro per sempre
-            .setLivePlaybackSpeedControl(
-                DefaultLivePlaybackSpeedControl.Builder()
-                    .setFallbackMinPlaybackSpeed(0.98f)
-                    .setFallbackMaxPlaybackSpeed(1.04f)
-                    .build()
-            )
-            // Seek su TS: salta direttamente al keyframe più vicino (istantaneo) invece
-            // del seek esatto che richiede ri-decodifica — solo per i live
-            .setSeekParameters(if (isLive) SeekParameters.CLOSEST_SYNC else SeekParameters.DEFAULT)
-            .build()
+        // Crea il player usando WavePlayerEngine già inizializzato sopra
+        player = waveEngine.createPlayer(
+            loadControl = loadControl,
+            mediaSourceFactory = mediaSourceFactory,
+            isLive = isLive
+        )
+        _playerState.value = player
+        refreshAudioOutputDevices()
+        val audioMgr = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        audioManagerForCallback = audioMgr
+        audioMgr?.registerAudioDeviceCallback(audioDeviceCallback, Handler(Looper.getMainLooper()))
         
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
@@ -882,10 +1010,18 @@ class PlayerActivity : ComponentActivity() {
                         _isLoading.value = false
                         bufferingHandler.removeCallbacks(bufferingTimeoutRunnable) // Cancel timeout
                         bufferingRetryCount = 0  // Reset retry counter on successful playback
+                        vodRetryCount = 0
                         hasReachedReady = true
                         // Il formato corrente funziona: memorizzalo per gli avvii successivi
                         if (contentType == ContentType.CHANNEL) rememberCurrentStreamFormat()
                         updateAudioTracks()  // Populate audio tracks when ready
+                        updateSubtitleTracks()
+                        _audioFormatSummary.value = waveEngine.formatAudioSummary(player.audioFormat)
+                        frameRateManager.applyFrameRate(
+                            this@PlayerActivity,
+                            player.videoFormat?.frameRate ?: 0f,
+                            _videoConfig.value.afrMode
+                        )
                         if (contentType == ContentType.CHANNEL) updateLiveState()
 
                         // ===== Diagnostica Passo 0: tunneling + formato video =====
@@ -914,6 +1050,13 @@ class PlayerActivity : ComponentActivity() {
             }
             
             override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+                if (videoSize.height > 0) {
+                    frameRateManager.applyFrameRate(
+                        this@PlayerActivity,
+                        player.videoFormat?.frameRate ?: 0f,
+                        _videoConfig.value.afrMode
+                    )
+                }
                 _videoQuality.value = videoQualityLabel(videoSize.height)
                 // Qualità REALE della sorgente: è l'unico dato verificato sul contenuto
                 // effettivamente riproducibile (quello nel DB è dedotto dal nome).
@@ -934,6 +1077,8 @@ class PlayerActivity : ComponentActivity() {
                 // il pulsante "audio" restava nascosto perche' la lista era quella del
                 // primo ready, spesso con una sola traccia.
                 updateAudioTracks()
+                updateSubtitleTracks()
+                _audioFormatSummary.value = waveEngine.formatAudioSummary(player.audioFormat)
 
                 // La traccia testuale compare qui dopo replaceMediaItem: è il momento in cui
                 // possiamo forzarne la selezione.
@@ -998,7 +1143,62 @@ class PlayerActivity : ComponentActivity() {
                         ).show()
                         finish()
                     }
+                    return
                 }
+
+                // Auto-recovery intelligente per VOD/Film/Episodi
+                val code = error.errorCode
+                val isDecoderError = code == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+                    code == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+                    code == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
+                    code == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES
+
+                if (isDecoderError &&
+                    !vodSwFallbackTried &&
+                    _videoConfig.value.decoderMode != VideoDecoderMode.SOFTWARE_FALLBACK
+                ) {
+                    vodSwFallbackTried = true
+                    android.widget.Toast.makeText(
+                        this@PlayerActivity,
+                        "Errore decoder HW → passaggio automatico a decoder software",
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                    hotReloadPlayer(
+                        overrideVideo = _videoConfig.value.copy(decoderMode = VideoDecoderMode.SOFTWARE_FALLBACK)
+                    )
+                    return
+                }
+
+                val isNetworkError = code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                    code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                    code == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+                    code == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+                    code == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE
+
+                if (isNetworkError && vodRetryCount < 3) {
+                    vodRetryCount++
+                    val retryDelay = 1_500L * (1 shl (vodRetryCount - 1)) // 1.5s, 3s, 6s
+                    android.widget.Toast.makeText(
+                        this@PlayerActivity,
+                        "Connessione persa, ripristino ($vodRetryCount/3)...",
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                    bufferingHandler.postDelayed({
+                        if (::player.isInitialized && !isFinishing) {
+                            val pos = player.currentPosition.coerceAtLeast(0L)
+                            if (pos > 0L) player.seekTo(pos)
+                            player.prepare()
+                            player.play()
+                        }
+                    }, retryDelay)
+                    return
+                }
+
+                android.widget.Toast.makeText(
+                    this@PlayerActivity,
+                    "Errore riproduzione: ${error.errorCodeName}",
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
             }
         })
     }
@@ -1112,6 +1312,10 @@ class PlayerActivity : ComponentActivity() {
             streamVariants = buildStreamVariants(streamUrl)
             streamVariantIndex = 0
             val mediaItem = MediaItem.fromUri(Uri.parse(currentVariantUrl()))
+            if (isMpvActive) {
+                mpvEngine?.loadMedia(currentVariantUrl())
+                return
+            }
             player.setMediaItem(mediaItem)
             player.prepare()
             player.play()
@@ -1325,6 +1529,10 @@ class PlayerActivity : ComponentActivity() {
 
     private fun seekBy(ms: Long, fromLiveControls: Boolean = false) {
         resetAutoPlayCounter()
+        if (isMpvActive) {
+            mpvEngine?.seekBy(ms)
+            return
+        }
         if (contentType == ContentType.CHANNEL) {
             updateLiveState()
             // Indietro/avanti esplicito sui live: se lo stream non è seekable il
@@ -1384,10 +1592,10 @@ class PlayerActivity : ComponentActivity() {
         resetAutoPlayCounter()
         if (_cumulativeSeekSeconds.intValue != 0) {
             val offsetMs = _cumulativeSeekSeconds.intValue * 1000L
-            val currentPos = player.currentPosition // Use fresh position
+            val currentPos = if (isMpvActive) mpvEngine?.currentPositionMs ?: 0L else player.currentPosition // Use fresh position
             
             // Calculate new position
-            val duration = player.duration
+            val duration = if (isMpvActive) mpvEngine?.durationMs ?: 0L else player.duration
             val newPosition = if (duration > 0) {
                 (currentPos + offsetMs).coerceIn(0, duration)
             } else {
@@ -1398,6 +1606,12 @@ class PlayerActivity : ComponentActivity() {
             // Live: non si può andare oltre il diretto (stile Sky/DAZN)
             if (contentType == ContentType.CHANNEL && newPosition >= liveSeekMaxMs() - 2_000) {
                 returnToLive()
+                cancelSeek()
+                return
+            }
+
+            if (isMpvActive) {
+                mpvEngine?.seekTo(newPosition)
                 cancelSeek()
                 return
             }
@@ -1431,6 +1645,12 @@ class PlayerActivity : ComponentActivity() {
             override fun run() {
                 if (contentType == ContentType.CHANNEL) {
                     updateLiveState()
+                }
+                if (_videoConfig.value.statsForNerdsEnabled && ::waveEngine.isInitialized) {
+                    _playerStats.value = waveEngine.collectStatsSnapshot(
+                        displayHz = frameRateManager.getCurrentRefreshRate(this@PlayerActivity),
+                        bufferProfile = _videoConfig.value.bufferProfile
+                    )
                 }
                 if (player.duration > 0) {
                     _currentPosition.longValue = player.currentPosition
@@ -2305,7 +2525,9 @@ class PlayerActivity : ComponentActivity() {
 
     private fun togglePlayPause() {
         resetAutoPlayCounter() // specific interaction reset
-        if (player.isPlaying) {
+        if (isMpvActive) {
+            mpvEngine?.togglePlayPause()
+        } else if (player.isPlaying) {
             player.pause()
         } else {
             player.play()
@@ -2649,9 +2871,9 @@ class PlayerActivity : ComponentActivity() {
     }
     
     private fun saveProgress() {
-        if (player.duration > 0) {
-            val currentPos = player.currentPosition
-            val totalDur = player.duration
+        val totalDur = if (isMpvActive) mpvEngine?.durationMs ?: 0L else player.duration
+        if (totalDur > 0) {
+            val currentPos = if (isMpvActive) mpvEngine?.currentPositionMs ?: 0L else player.currentPosition
             val remainingMs = totalDur - currentPos
             // Completato se visto oltre il 95% OPPURE se mancano ≤ 6 minuti
             // (finestra titoli di coda). Il contenuto viene poi mostrato come
@@ -2863,6 +3085,12 @@ class PlayerActivity : ComponentActivity() {
         } catch (e: Exception) {
             // Already unregistered
         }
+        try {
+            audioManagerForCallback?.unregisterAudioDeviceCallback(audioDeviceCallback)
+        } catch (_: Exception) {
+            // Already unregistered
+        }
+        audioManagerForCallback = null
         
         progressHandler.removeCallbacksAndMessages(null)
         nextEpisodeHandler.removeCallbacksAndMessages(null)
@@ -2874,7 +3102,10 @@ class PlayerActivity : ComponentActivity() {
         creditsAudioMonitor.introActive = false
         creditsAudioMonitor.setIntroReference(null)
         creditsAudioMonitor.reset()
+        mpvEngine?.release()
+        mpvEngine = null
         if (::player.isInitialized) player.release()
+        frameRateManager.restoreDefaultMode(this)
 
         // L'Activity muore: il timer (se attivo) resta nel singleton per il prossimo
         // episodio, ma non deve più richiamare questa istanza.
@@ -2901,7 +3132,7 @@ class PlayerActivity : ComponentActivity() {
         val newSpeed = speeds[nextIndex]
         
         _playbackSpeed.floatValue = newSpeed
-        player.setPlaybackSpeed(newSpeed)
+        if (isMpvActive) mpvEngine?.setPlaybackSpeed(newSpeed) else player.setPlaybackSpeed(newSpeed)
     }
     
     /**
@@ -2933,7 +3164,11 @@ class PlayerActivity : ComponentActivity() {
                         trackIndex = j,
                         language = language,
                         label = label,
-                        isSelected = isSelected
+                        isSelected = isSelected,
+                        codecInfo = WavePlayerEngine.formatCodecLabel(
+                            format.sampleMimeType,
+                            format.channelCount
+                        )
                     ))
                     
                     if (isSelected) {
@@ -2951,10 +3186,240 @@ class PlayerActivity : ComponentActivity() {
         )
     }
     
+    private fun onAudioConfigChanged(newConfig: WaveAudioConfig) {
+        val normalized = newConfig.normalized()
+        val outputModeChanged = normalized.outputMode != _audioConfig.value.outputMode
+        _audioConfig.value = normalized
+        if (::waveEngine.isInitialized) {
+            waveEngine.updateAudioConfig(normalized)
+            if (!isMpvActive && ::player.isInitialized) {
+                _audioFormatSummary.value = waveEngine.formatAudioSummary(player.audioFormat)
+            }
+        }
+        if (isMpvActive) {
+            mpvEngine?.applyAudioConfig(normalized)
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            userPreferences.saveWaveAudioConfig(normalized)
+        }
+        if (outputModeChanged && !isMpvActive) {
+            android.widget.Toast.makeText(
+                this,
+                "Cambio modalità audio in corso...",
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
+            hotReloadPlayer(overrideAudio = normalized)
+        }
+    }
+
+    private fun onVideoConfigChanged(newConfig: WaveVideoConfig) {
+        val oldConfig = _videoConfig.value
+        val backendChanged = newConfig.backend != oldConfig.backend
+        val needsRestart = backendChanged ||
+            newConfig.bufferProfile != oldConfig.bufferProfile ||
+            newConfig.decoderMode != oldConfig.decoderMode
+        _videoConfig.value = newConfig
+        if (isMpvActive && !backendChanged) {
+            mpvEngine?.applyVideoConfig(newConfig)
+            val hz = frameRateManager.applyFrameRate(this, mpvEngine?.videoFps ?: 0f, newConfig.afrMode)
+            if (newConfig.statsForNerdsEnabled) {
+                mpvEngine?.let { _playerStats.value = it.collectStatsSnapshot(hz, newConfig.bufferProfile) }
+            }
+        } else if (::waveEngine.isInitialized) {
+            waveEngine.updateAfrMode(newConfig.afrMode)
+            val fps = if (::player.isInitialized) player.videoFormat?.frameRate ?: 0f else 0f
+            val hz = frameRateManager.applyFrameRate(this, fps, newConfig.afrMode)
+            if (newConfig.statsForNerdsEnabled) {
+                _playerStats.value = waveEngine.collectStatsSnapshot(hz, newConfig.bufferProfile)
+            }
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            userPreferences.saveWaveVideoConfig(newConfig)
+        }
+        if (needsRestart) {
+            android.widget.Toast.makeText(
+                this,
+                if (backendChanged) "Passaggio a ${newConfig.backend.label}..." else "Aggiornamento motore video...",
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
+            hotReloadPlayer(overrideVideo = newConfig)
+        }
+    }
+
+    @androidx.annotation.OptIn(UnstableApi::class)
+    private fun hotReloadPlayer(
+        overrideAudio: WaveAudioConfig = _audioConfig.value,
+        overrideVideo: WaveVideoConfig = _videoConfig.value
+    ) {
+        if (isHotReloading || isFinishing || isDestroyed) return
+        isHotReloading = true
+        try {
+            val isLive = contentType == ContentType.CHANNEL
+            val resumePos = when {
+                isLive -> androidx.media3.common.C.TIME_UNSET
+                isMpvActive -> (mpvEngine?.currentPositionMs ?: 0L).coerceAtLeast(0L)
+                ::player.isInitialized -> player.currentPosition.coerceAtLeast(0L)
+                else -> androidx.media3.common.C.TIME_UNSET
+            }
+            val wasPlaying = if (isMpvActive) {
+                mpvEngine?.isPlaying ?: true
+            } else if (::player.isInitialized) {
+                player.playWhenReady
+            } else true
+            val currentMediaItem = if (!isMpvActive && ::player.isInitialized) player.currentMediaItem else null
+            val currentSpeed = _playbackSpeed.floatValue
+
+            stopProgressUpdates()
+            mediaSession?.release()
+            mediaSession = null
+            try {
+                audioManagerForCallback?.unregisterAudioDeviceCallback(audioDeviceCallback)
+            } catch (_: Exception) {}
+            audioManagerForCallback = null
+
+            mpvEngine?.release()
+            mpvEngine = null
+            if (::player.isInitialized) {
+                player.release()
+            }
+
+            initPlayer(overrideAudio = overrideAudio, overrideVideo = overrideVideo)
+            setupMediaSession()
+
+            if (isMpvActive) {
+                mpvEngine?.setPlaybackSpeed(currentSpeed)
+                val targetUrl = currentVariantUrl().ifEmpty { streamUrl }
+                if (targetUrl.isNotEmpty()) {
+                    mpvEngine?.loadMedia(targetUrl, if (resumePos != androidx.media3.common.C.TIME_UNSET) resumePos else 0L)
+                }
+            } else {
+                _selectedAudioDeviceId.value?.let { deviceId ->
+                    waveEngine.setPreferredAudioDevice(deviceId)
+                }
+                player.setPlaybackSpeed(currentSpeed)
+
+                if (currentMediaItem != null) {
+                    player.setMediaItem(currentMediaItem, resumePos)
+                    player.prepare()
+                    player.playWhenReady = wasPlaying
+                } else if (streamUrl.isNotEmpty()) {
+                    startPlayback()
+                    if (resumePos != androidx.media3.common.C.TIME_UNSET && resumePos > 0L) {
+                        player.seekTo(resumePos)
+                    }
+                }
+            }
+        } finally {
+            isHotReloading = false
+        }
+    }
+
+    private fun onSubtitleConfigChanged(newConfig: WaveSubtitleConfig) {
+        _subtitleConfig.value = newConfig
+        if (isMpvActive) {
+            mpvEngine?.applySubtitleConfig(newConfig)
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            userPreferences.saveWaveSubtitleConfig(newConfig)
+        }
+    }
+
+    private fun updateSubtitleTracks() {
+        if (!::player.isInitialized) return
+        val tracks = mutableListOf<SubtitleTrackOption>()
+        var anySelected = false
+        for (i in 0 until player.currentTracks.groups.size) {
+            val group = player.currentTracks.groups[i]
+            if (group.type == androidx.media3.common.C.TRACK_TYPE_TEXT) {
+                for (j in 0 until group.length) {
+                    val format = group.getTrackFormat(j)
+                    val language = format.language ?: "und"
+                    val label = format.label ?: getLanguageName(language)
+                    val isSelected = group.isTrackSelected(j)
+                    if (isSelected) anySelected = true
+                    tracks.add(
+                        SubtitleTrackOption(
+                            index = tracks.size,
+                            groupIndex = i,
+                            trackIndex = j,
+                            label = label,
+                            language = language,
+                            isSelected = isSelected
+                        )
+                    )
+                }
+            }
+        }
+        _subtitleTracks.value = tracks
+        _subtitlesDisabled.value = !anySelected && tracks.isNotEmpty()
+    }
+
+    private fun selectSubtitleTrack(option: SubtitleTrackOption?) {
+        if (isMpvActive) {
+            mpvEngine?.selectSubtitleTrack(option?.trackIndex)
+            _subtitlesDisabled.value = option == null
+            _subtitleTracks.value = _subtitleTracks.value.map { it.copy(isSelected = option != null && it.index == option.index) }
+            return
+        }
+        val selector = player.trackSelector as? androidx.media3.exoplayer.trackselection.DefaultTrackSelector ?: return
+        if (option == null) {
+            selector.parameters = selector.buildUponParameters()
+                .clearOverridesOfType(androidx.media3.common.C.TRACK_TYPE_TEXT)
+                .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, true)
+                .build()
+            _subtitlesDisabled.value = true
+            _subtitleTracks.value = _subtitleTracks.value.map { it.copy(isSelected = false) }
+            return
+        }
+        val group = player.currentTracks.groups.getOrNull(option.groupIndex) ?: return
+        val override = androidx.media3.common.TrackSelectionOverride(group.mediaTrackGroup, option.trackIndex)
+        selector.parameters = selector.buildUponParameters()
+            .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, false)
+            .setOverrideForType(override)
+            .build()
+        _subtitlesDisabled.value = false
+        _subtitleTracks.value = _subtitleTracks.value.map { it.copy(isSelected = it.index == option.index) }
+    }
+
+    private fun refreshAudioOutputDevices() {
+        if (!::waveEngine.isInitialized) return
+        val devices = waveEngine.listOutputDevices()
+        _audioOutputDevices.value = devices
+        val currentId = _selectedAudioDeviceId.value
+        if (currentId != null && devices.none { it.id == currentId }) {
+            // Il dispositivo selezionato è stato scollegato: torna a predefinito
+            _selectedAudioDeviceId.value = null
+            waveEngine.setPreferredAudioDevice(null)
+        }
+    }
+
+    private fun onAudioOutputDeviceSelected(option: AudioOutputDeviceOption) {
+        if (!::waveEngine.isInitialized) return
+        val applied = waveEngine.setPreferredAudioDevice(option.id)
+        if (applied) {
+            _selectedAudioDeviceId.value = option.id
+        } else {
+            _selectedAudioDeviceId.value = null
+            waveEngine.setPreferredAudioDevice(null)
+            refreshAudioOutputDevices()
+            android.widget.Toast.makeText(
+                this,
+                "Dispositivo audio non più disponibile: ripristinato predefinito",
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
     /**
      * Select audio track by index
      */
     private fun selectAudioTrack(trackInfo: AudioTrackInfo) {
+        if (isMpvActive) {
+            mpvEngine?.selectAudioTrack(trackInfo.trackIndex)
+            _currentAudioTrack.intValue = trackInfo.index
+            _audioTracks.value = _audioTracks.value.map { it.copy(isSelected = it.index == trackInfo.index) }
+            return
+        }
         val trackSelector = player.trackSelector as? androidx.media3.exoplayer.trackselection.DefaultTrackSelector
         trackSelector?.let { selector ->
             val override = androidx.media3.common.TrackSelectionOverride(
@@ -3000,6 +3465,7 @@ data class AudioTrackInfo(
     val trackIndex: Int,
     val language: String,
     val label: String,
-    val isSelected: Boolean
+    val isSelected: Boolean,
+    val codecInfo: String = ""
 )
 

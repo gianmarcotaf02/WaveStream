@@ -17,6 +17,26 @@ import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import it.wavestream.app.player.engine.AfrMode
+import it.wavestream.app.player.engine.AudioOutputDeviceOption
+import it.wavestream.app.player.engine.AudioOutputMode
+import it.wavestream.app.player.engine.AudioPreset
+import it.wavestream.app.player.engine.BufferProfile
+import it.wavestream.app.player.engine.PlayerBackend
+import it.wavestream.app.player.engine.PlayerStatsSnapshot
+import it.wavestream.app.player.engine.SubtitlePosition
+import it.wavestream.app.player.engine.SubtitleStylePreset
+import it.wavestream.app.player.engine.SubtitleTextSize
+import it.wavestream.app.player.engine.SubtitleTrackOption
+import it.wavestream.app.player.engine.VideoDecoderMode
+import it.wavestream.app.player.engine.VideoResizeMode
+import it.wavestream.app.player.engine.WaveAudioConfig
+import it.wavestream.app.player.engine.WaveSubtitleConfig
+import it.wavestream.app.player.engine.WaveVideoConfig
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -118,6 +138,23 @@ fun TvPlayerScreen(
     audioTracks: List<AudioTrackInfo> = emptyList(),
     currentAudioTrack: Int = 0,
     onAudioTrackChange: (AudioTrackInfo) -> Unit = {},
+    audioConfig: WaveAudioConfig = WaveAudioConfig(),
+    audioFormatSummary: String = "",
+    onAudioConfigChange: (WaveAudioConfig) -> Unit = {},
+    audioOutputDevices: List<AudioOutputDeviceOption> = emptyList(),
+    selectedAudioDeviceId: Int? = null,
+    onAudioOutputDeviceSelect: (AudioOutputDeviceOption) -> Unit = {},
+    videoConfig: WaveVideoConfig = WaveVideoConfig(),
+    playerStats: PlayerStatsSnapshot = PlayerStatsSnapshot(),
+    onVideoConfigChange: (WaveVideoConfig) -> Unit = {},
+    subtitleConfig: WaveSubtitleConfig = WaveSubtitleConfig(),
+    subtitleTracks: List<SubtitleTrackOption> = emptyList(),
+    subtitlesDisabled: Boolean = false,
+    onSubtitleConfigChange: (WaveSubtitleConfig) -> Unit = {},
+    onSubtitleTrackSelect: (SubtitleTrackOption?) -> Unit = {},
+    activeBackend: PlayerBackend = PlayerBackend.MEDIA3_PRO,
+    onMpvSurfaceReady: (android.view.Surface) -> Unit = {},
+    onMpvSurfaceDestroyed: () -> Unit = {},
     @Suppress("UNUSED_PARAMETER")
     autoPlayEnabled: Boolean = true,
     hasNextEpisode: Boolean = false,
@@ -205,15 +242,18 @@ fun TvPlayerScreen(
     // dall'esterno (SleepTimerController) così il conto alla rovescia non si azzera
     // quando cambia episodio. Qui resta solo l'apertura del menu.
     var sleepMenuOpen by remember { mutableStateOf(false) }
+    var audioMenuOpen by remember { mutableStateOf(false) }
+    var videoMenuOpen by remember { mutableStateOf(false) }
+    var subtitleMenuOpen by remember { mutableStateOf(false) }
     // Auto-hide controls dopo un periodo di INATTIVIT\u00c0 (nessun tasto premuto).
-    // Non nasconde mentre si cerca, si naviga i controlli o \u00e8 aperto il menu del timer.
+    // Non nasconde mentre si cerca, si naviga i controlli o \u00e8 aperto un menu.
     // In riproduzione spariscono dopo 3s; in pausa restano 10s e poi si nascondono con
     // la stessa animazione. L'overlay "in pausa" NON dipende da controlsVisible: resta
     // visibile anche quando i controlli svaniscono.
-    LaunchedEffect(controlsVisible, isPlaying, seekIndicatorVisible, cumulativeSeekSeconds, lastKeyInteraction, sleepMenuOpen) {
-        if (controlsVisible && !sleepMenuOpen) {
+    LaunchedEffect(controlsVisible, isPlaying, seekIndicatorVisible, cumulativeSeekSeconds, lastKeyInteraction, sleepMenuOpen, audioMenuOpen, videoMenuOpen, subtitleMenuOpen) {
+        if (controlsVisible && !sleepMenuOpen && !audioMenuOpen && !videoMenuOpen && !subtitleMenuOpen) {
             delay(if (isPlaying) 3_000L else 10_000L)
-            if (!seekIndicatorVisible && cumulativeSeekSeconds == 0 && !sleepMenuOpen) {
+            if (!seekIndicatorVisible && cumulativeSeekSeconds == 0 && !sleepMenuOpen && !audioMenuOpen && !videoMenuOpen && !subtitleMenuOpen) {
                 onControlsVisibilityChanged(false)
             }
         }
@@ -288,7 +328,48 @@ fun TvPlayerScreen(
             label = "videoWidth"
         )
         
-        // Video Player
+        // Video Player (Dual Engine: Media3 Pro / libmpv)
+        val videoSurfaceModifier = Modifier
+            .align(Alignment.CenterStart)
+            .width(videoWidth)
+            .graphicsLayer { alpha = surfaceAlpha.value }
+            .then(
+                if (isMiniPlayer) {
+                    Modifier
+                        .padding(start = 40.dp)
+                        .aspectRatio(16f / 9f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .border(1.dp, Color.White.copy(alpha = 0.15f), RoundedCornerShape(12.dp))
+                } else {
+                    Modifier.height(maxHeight)
+                }
+            )
+
+        if (activeBackend == PlayerBackend.LIBMPV) {
+            AndroidView(
+                factory = { context ->
+                    SurfaceView(context).apply {
+                        holder.addCallback(object : android.view.SurfaceHolder.Callback {
+                            override fun surfaceCreated(holder: android.view.SurfaceHolder) {
+                                onMpvSurfaceReady(holder.surface)
+                            }
+                            override fun surfaceChanged(
+                                holder: android.view.SurfaceHolder,
+                                format: Int,
+                                width: Int,
+                                height: Int
+                            ) {
+                                onMpvSurfaceReady(holder.surface)
+                            }
+                            override fun surfaceDestroyed(holder: android.view.SurfaceHolder) {
+                                onMpvSurfaceDestroyed()
+                            }
+                        })
+                    }
+                },
+                modifier = videoSurfaceModifier
+            )
+        } else {
         AndroidView(
             factory = { context ->
                 PlayerView(context).apply {
@@ -298,23 +379,58 @@ fun TvPlayerScreen(
                     playerViewState.value = this
                 }
             },
-            update = { it.player = player },
-            modifier = Modifier
-                .align(Alignment.CenterStart)
-                .width(videoWidth)
-                .graphicsLayer { alpha = surfaceAlpha.value }
-                .then(
-                    if (isMiniPlayer) {
-                        Modifier
-                            .padding(start = 40.dp)
-                            .aspectRatio(16f / 9f)
-                            .clip(RoundedCornerShape(12.dp))
-                            .border(1.dp, Color.White.copy(alpha = 0.15f), RoundedCornerShape(12.dp))
-                    } else {
-                        Modifier.height(maxHeight)
+            update = { view ->
+                view.player = player
+                view.resizeMode = when (videoConfig.resizeMode) {
+                    VideoResizeMode.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    VideoResizeMode.ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                    VideoResizeMode.FILL -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                }
+                view.subtitleView?.let { subView ->
+                    subView.setApplyEmbeddedStyles(false)
+                    subView.setApplyEmbeddedFontSizes(false)
+                    subView.setFractionalTextSize(subtitleConfig.textSize.fraction)
+                    subView.setBottomPaddingFraction(subtitleConfig.position.bottomPaddingFraction)
+                    val style = when (subtitleConfig.stylePreset) {
+                        SubtitleStylePreset.WHITE_OUTLINE -> CaptionStyleCompat(
+                            android.graphics.Color.WHITE,
+                            android.graphics.Color.TRANSPARENT,
+                            android.graphics.Color.TRANSPARENT,
+                            CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                            android.graphics.Color.BLACK,
+                            null
+                        )
+                        SubtitleStylePreset.WHITE_BOX -> CaptionStyleCompat(
+                            android.graphics.Color.WHITE,
+                            android.graphics.Color.argb(170, 0, 0, 0),
+                            android.graphics.Color.TRANSPARENT,
+                            CaptionStyleCompat.EDGE_TYPE_NONE,
+                            android.graphics.Color.TRANSPARENT,
+                            null
+                        )
+                        SubtitleStylePreset.YELLOW_OUTLINE -> CaptionStyleCompat(
+                            android.graphics.Color.rgb(255, 235, 59),
+                            android.graphics.Color.TRANSPARENT,
+                            android.graphics.Color.TRANSPARENT,
+                            CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                            android.graphics.Color.BLACK,
+                            null
+                        )
+                        SubtitleStylePreset.YELLOW_BOX -> CaptionStyleCompat(
+                            android.graphics.Color.rgb(255, 235, 59),
+                            android.graphics.Color.argb(170, 0, 0, 0),
+                            android.graphics.Color.TRANSPARENT,
+                            CaptionStyleCompat.EDGE_TYPE_NONE,
+                            android.graphics.Color.TRANSPARENT,
+                            null
+                        )
                     }
-                )
+                    subView.setStyle(style)
+                }
+            },
+            modifier = videoSurfaceModifier
         )
+        }
         
         // Debug overlay: rilevamento titoli di coda (attivabile dalle impostazioni)
         if (creditsDetectionDebug) {
@@ -427,7 +543,7 @@ fun TvPlayerScreen(
                 onReturnToLive = onReturnToLive,
                 onToggleMiniPlayer = onToggleMiniPlayer,
                 onRestart = onRestart,
-                onSubtitles = onSubtitles,
+                onSubtitles = { subtitleMenuOpen = true },
                 cumulativeSeekSeconds = cumulativeSeekSeconds, // Pass cumulative seconds
                 onSeek = onSeek,
                 onSeekConfirm = onSeekConfirm,
@@ -439,6 +555,10 @@ fun TvPlayerScreen(
                 audioTracks = audioTracks,
                 currentAudioTrack = currentAudioTrack,
                 onAudioTrackChange = onAudioTrackChange,
+                audioConfig = audioConfig,
+                onAudioMenuClick = { audioMenuOpen = true },
+                videoConfig = videoConfig,
+                onVideoMenuClick = { videoMenuOpen = true },
                 hasNextEpisode = hasNextEpisode,
                 hasPreviousEpisode = hasPreviousEpisode,
                 onPlayNext = onPlayNext,
@@ -462,6 +582,59 @@ fun TvPlayerScreen(
                     sleepMenuOpen = false
                 },
                 onDismiss = { sleepMenuOpen = false }
+            )
+        }
+
+        // Dialog Audio Pro (Volume/Boost, DSP, Uscita, Delay, Tracce)
+        if (audioMenuOpen) {
+            AudioProDialog(
+                config = audioConfig,
+                formatSummary = audioFormatSummary,
+                audioTracks = audioTracks,
+                currentTrack = currentAudioTrack,
+                onConfigChange = onAudioConfigChange,
+                audioOutputDevices = audioOutputDevices,
+                selectedAudioDeviceId = selectedAudioDeviceId,
+                onAudioOutputDeviceSelect = onAudioOutputDeviceSelect,
+                onTrackChange = { track ->
+                    onAudioTrackChange(track)
+                },
+                onDismiss = { audioMenuOpen = false }
+            )
+        }
+
+        // Dialog Video Pro (Formato, AFR, Stats for Nerds, Buffer, Decoder)
+        if (videoMenuOpen) {
+            VideoProDialog(
+                config = videoConfig,
+                onConfigChange = onVideoConfigChange,
+                onDismiss = { videoMenuOpen = false }
+            )
+        }
+
+        // Dialog Sottotitoli Pro (stile per proiettore, tracce incorporate, ricerca OpenSubtitles)
+        if (subtitleMenuOpen) {
+            SubtitlesProDialog(
+                config = subtitleConfig,
+                tracks = subtitleTracks,
+                disabled = subtitlesDisabled,
+                onConfigChange = onSubtitleConfigChange,
+                onTrackSelect = onSubtitleTrackSelect,
+                onSearchOnline = {
+                    subtitleMenuOpen = false
+                    onSubtitles()
+                },
+                onDismiss = { subtitleMenuOpen = false }
+            )
+        }
+
+        // Overlay telemetrico non invasivo Stats for Nerds
+        if (videoConfig.statsForNerdsEnabled && !isMiniPlayer) {
+            StatsForNerdsOverlay(
+                stats = playerStats,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(top = 24.dp, start = 28.dp)
             )
         }
         
@@ -910,6 +1083,10 @@ private fun ModernPlayerControls(
     audioTracks: List<AudioTrackInfo>,
     currentAudioTrack: Int,
     onAudioTrackChange: (AudioTrackInfo) -> Unit,
+    audioConfig: WaveAudioConfig,
+    onAudioMenuClick: () -> Unit,
+    videoConfig: WaveVideoConfig,
+    onVideoMenuClick: () -> Unit,
     hasNextEpisode: Boolean,
     hasPreviousEpisode: Boolean,
     onPlayNext: () -> Unit,
@@ -1153,14 +1330,17 @@ private fun ModernPlayerControls(
                         focusRequester = bottomFirstFocusRequester
                     )
                     
-                    // Audio tracks (if multiple)
-                    if (audioTracks.size > 1) {
-                        ModernAudioButton(
-                            audioTracks = audioTracks,
-                            currentTrack = currentAudioTrack,
-                            onTrackChange = onAudioTrackChange
-                        )
-                    }
+                    // Audio Pro (sempre visibile: Volume/Boost, DSP, Uscita, Sync, Tracce)
+                    ModernAudioProButton(
+                        audioConfig = audioConfig,
+                        onClick = onAudioMenuClick
+                    )
+
+                    // Video Pro (Formato, AFR, Stats for Nerds, Buffer, Decoder)
+                    ModernVideoProButton(
+                        videoConfig = videoConfig,
+                        onClick = onVideoMenuClick
+                    )
                     
                     // Subtitles
                     ModernIconButton(
@@ -2279,6 +2459,1164 @@ private fun SleepTimerDialog(
             if (attached) {
                 delay(30)
                 runCatching { selectedFocusRequester.requestFocus() }
+                return@LaunchedEffect
+            }
+        }
+    }
+}
+
+/**
+ * Pulsante compatto "Audio Pro" nella barra controlli (sempre visibile).
+ */
+@Composable
+private fun ModernAudioProButton(
+    audioConfig: WaveAudioConfig,
+    onClick: () -> Unit
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isFocused by interactionSource.collectIsFocusedAsState()
+    val isBoosted = audioConfig.volumePercent > 100
+    val isCustomPreset = audioConfig.preset != AudioPreset.STANDARD
+
+    val labelText = buildString {
+        append("${audioConfig.volumePercent}%")
+        if (isCustomPreset) {
+            append(" · ")
+            append(
+                when (audioConfig.preset) {
+                    AudioPreset.DIALOGUE_BOOST -> "Voci"
+                    AudioPreset.NIGHT_MODE -> "Notte"
+                    AudioPreset.CINEMA -> "Cinema"
+                    AudioPreset.STANDARD -> ""
+                }
+            )
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(20.dp))
+            .background(
+                when {
+                    isFocused -> WaveStreamColors.Accent
+                    isBoosted || isCustomPreset -> WaveStreamColors.Accent.copy(alpha = 0.25f)
+                    else -> Color.White.copy(alpha = 0.1f)
+                }
+            )
+            .border(
+                width = if (isFocused) 2.dp else 1.dp,
+                color = if (isFocused) Color.White else if (isBoosted) WaveStreamColors.Accent.copy(alpha = 0.7f) else Color.White.copy(alpha = 0.18f),
+                shape = RoundedCornerShape(20.dp)
+            )
+            .focusable(interactionSource = interactionSource)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+            contentDescription = "Audio Pro",
+            tint = Color.White,
+            modifier = Modifier.size(18.dp)
+        )
+        Text(
+            text = labelText,
+            style = MaterialTheme.typography.labelLarge,
+            color = Color.White,
+            fontWeight = FontWeight.SemiBold
+        )
+    }
+}
+
+/**
+ * Dialog "Audio Pro" per WavePlayerEngine:
+ * - Volume / Boost (0..200% con soft-limiter anti-clipping)
+ * - Profili DSP (Standard, Dialoghi+, Notte DRC, Cinema)
+ * - Modalità Uscita (Stereo PCM Pro DSP / Passthrough HDMI)
+ * - Ritardo Audio Sync (0..500 ms)
+ * - Selezione Tracce Audio con badge codec/canali
+ */
+@Composable
+private fun AudioProDialog(
+    config: WaveAudioConfig,
+    formatSummary: String,
+    audioTracks: List<AudioTrackInfo>,
+    currentTrack: Int,
+    onConfigChange: (WaveAudioConfig) -> Unit,
+    audioOutputDevices: List<AudioOutputDeviceOption>,
+    selectedAudioDeviceId: Int?,
+    onAudioOutputDeviceSelect: (AudioOutputDeviceOption) -> Unit,
+    onTrackChange: (AudioTrackInfo) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val rootFocusRequester = remember { FocusRequester() }
+    val firstControlFocusRequester = remember { FocusRequester() }
+    val scrollState = rememberScrollState()
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            dismissOnBackPress = true,
+            dismissOnClickOutside = true
+        )
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.72f))
+                .focusRequester(rootFocusRequester)
+                .focusable()
+                .onPreviewKeyEvent { event ->
+                    if (event.type == KeyEventType.KeyDown &&
+                        (event.key == Key.Back || event.key == Key.Escape)
+                    ) {
+                        onDismiss()
+                        true
+                    } else {
+                        false
+                    }
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            GlassSurface(
+                shape = RoundedCornerShape(20.dp),
+                fill = GlassTokens.SurfaceFillStrong,
+                stroke = GlassTokens.StrokeGradient,
+                strokeWidth = 1.dp,
+                modifier = Modifier
+                    .width(560.dp)
+                    .heightIn(max = 620.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(scrollState)
+                        .padding(22.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    // Header + badge formato rilevato
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                                contentDescription = null,
+                                tint = WaveStreamColors.Accent,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Text(
+                                text = "Audio Pro",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        if (formatSummary.isNotBlank()) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color.White.copy(alpha = 0.12f))
+                                    .border(
+                                        1.dp,
+                                        Color.White.copy(alpha = 0.18f),
+                                        RoundedCornerShape(10.dp)
+                                    )
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = formatSummary,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White.copy(alpha = 0.92f),
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+
+                    // 1. Volume / Boost (0..200%)
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Volume & Boost DSP",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            AudioProStepperButton(
+                                label = "−",
+                                onClick = {
+                                    onConfigChange(
+                                        config.copy(
+                                            volumePercent = (config.volumePercent - WaveAudioConfig.VOLUME_STEP)
+                                                .coerceIn(WaveAudioConfig.MIN_VOLUME_PERCENT, WaveAudioConfig.MAX_VOLUME_PERCENT)
+                                        )
+                                    )
+                                },
+                                modifier = Modifier.focusRequester(firstControlFocusRequester)
+                            )
+
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${config.volumePercent}%",
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    color = if (config.volumePercent > 100) WaveStreamColors.Accent else Color.White,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                if (config.volumePercent > 100) {
+                                    Spacer(Modifier.width(8.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(WaveStreamColors.Accent.copy(alpha = 0.25f))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = "BOOST",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = WaveStreamColors.Accent,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+
+                            AudioProStepperButton(
+                                label = "+",
+                                onClick = {
+                                    onConfigChange(
+                                        config.copy(
+                                            volumePercent = (config.volumePercent + WaveAudioConfig.VOLUME_STEP)
+                                                .coerceIn(WaveAudioConfig.MIN_VOLUME_PERCENT, WaveAudioConfig.MAX_VOLUME_PERCENT)
+                                        )
+                                    )
+                                }
+                            )
+                        }
+                        if (config.outputMode == AudioOutputMode.AUTO_PASSTHROUGH && config.volumePercent > 100) {
+                            Text(
+                                text = "In modalità Passthrough il boost DSP è disattivato oltre il 100%.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFFFFB74D)
+                            )
+                        }
+                    }
+
+                    // 2. Profilo Audio (DSP)
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Profilo Audio",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            AudioPreset.entries.forEach { preset ->
+                                AudioProChip(
+                                    label = when (preset) {
+                                        AudioPreset.NIGHT_MODE -> "Notte"
+                                        else -> preset.label
+                                    },
+                                    selected = config.preset == preset,
+                                    onClick = { onConfigChange(config.copy(preset = preset)) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                        Text(
+                            text = config.preset.description,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.65f)
+                        )
+                    }
+
+                    // 3. Uscita Audio
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Uscita Audio",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            AudioOutputMode.entries.forEach { mode ->
+                                AudioProChip(
+                                    label = if (mode == AudioOutputMode.STEREO_PCM) "Stereo PCM" else "Passthrough",
+                                    selected = config.outputMode == mode,
+                                    onClick = { onConfigChange(config.copy(outputMode = mode)) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                        Text(
+                            text = config.outputMode.description,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.65f)
+                        )
+                    }
+
+                    // 4. Dispositivo di uscita (HDMI / Bluetooth / USB / Predefinito)
+                    if (audioOutputDevices.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Dispositivo di uscita",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White.copy(alpha = 0.72f),
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            audioOutputDevices.forEach { device ->
+                                AudioProOptionRow(
+                                    title = device.name,
+                                    badge = device.typeLabel,
+                                    selected = device.id == selectedAudioDeviceId,
+                                    onClick = { onAudioOutputDeviceSelect(device) }
+                                )
+                            }
+                        }
+                    }
+
+                    // 5. Ritardo Audio (Sync)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Ritardo Audio (Sync)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White.copy(alpha = 0.72f),
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = if (config.audioDelayMs == 0) "Nessun ritardo" else "+${config.audioDelayMs} ms",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.White
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            AudioProStepperButton(
+                                label = "−",
+                                onClick = {
+                                    onConfigChange(
+                                        config.copy(
+                                            audioDelayMs = (config.audioDelayMs - WaveAudioConfig.DELAY_STEP_MS)
+                                                .coerceIn(WaveAudioConfig.MIN_DELAY_MS, WaveAudioConfig.MAX_DELAY_MS)
+                                        )
+                                    )
+                                }
+                            )
+                            AudioProStepperButton(
+                                label = "+",
+                                onClick = {
+                                    onConfigChange(
+                                        config.copy(
+                                            audioDelayMs = (config.audioDelayMs + WaveAudioConfig.DELAY_STEP_MS)
+                                                .coerceIn(WaveAudioConfig.MIN_DELAY_MS, WaveAudioConfig.MAX_DELAY_MS)
+                                        )
+                                    )
+                                }
+                            )
+                        }
+                    }
+
+                    // 5. Tracce Audio
+                    if (audioTracks.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Tracce Audio",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White.copy(alpha = 0.72f),
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            audioTracks.forEach { track ->
+                                AudioProOptionRow(
+                                    title = track.label,
+                                    badge = track.codecInfo,
+                                    selected = track.index == currentTrack,
+                                    onClick = { onTrackChange(track) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        repeat(15) {
+            delay(50)
+            val attached = runCatching { rootFocusRequester.requestFocus() }.isSuccess
+            if (attached) {
+                delay(30)
+                runCatching { firstControlFocusRequester.requestFocus() }
+                return@LaunchedEffect
+            }
+        }
+    }
+}
+
+@Composable
+private fun AudioProStepperButton(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isFocused by interactionSource.collectIsFocusedAsState()
+
+    Box(
+        modifier = modifier
+            .size(width = 52.dp, height = 40.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(
+                if (isFocused) WaveStreamColors.Accent else Color.White.copy(alpha = 0.12f)
+            )
+            .border(
+                width = if (isFocused) 2.dp else 1.dp,
+                color = if (isFocused) Color.White else Color.White.copy(alpha = 0.2f),
+                shape = RoundedCornerShape(10.dp)
+            )
+            .focusable(interactionSource = interactionSource)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            color = Color.White,
+            fontSize = 20.sp,
+            fontWeight = FontWeight.Bold
+        )
+    }
+}
+
+@Composable
+private fun AudioProChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isFocused by interactionSource.collectIsFocusedAsState()
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(
+                when {
+                    isFocused -> WaveStreamColors.Accent
+                    selected -> WaveStreamColors.Accent.copy(alpha = 0.28f)
+                    else -> Color.White.copy(alpha = 0.08f)
+                }
+            )
+            .border(
+                width = if (isFocused) 2.dp else 1.dp,
+                color = when {
+                    isFocused -> Color.White
+                    selected -> WaveStreamColors.Accent
+                    else -> Color.White.copy(alpha = 0.14f)
+                },
+                shape = RoundedCornerShape(10.dp)
+            )
+            .focusable(interactionSource = interactionSource)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 10.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            color = Color.White,
+            fontWeight = if (selected || isFocused) FontWeight.Bold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun AudioProOptionRow(
+    title: String,
+    badge: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isFocused by interactionSource.collectIsFocusedAsState()
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(
+                when {
+                    isFocused -> WaveStreamColors.Accent
+                    selected -> Color.White.copy(alpha = 0.12f)
+                    else -> Color.White.copy(alpha = 0.05f)
+                }
+            )
+            .border(
+                width = if (isFocused) 2.dp else 0.dp,
+                color = if (isFocused) Color.White else Color.Transparent,
+                shape = RoundedCornerShape(10.dp)
+            )
+            .focusable(interactionSource = interactionSource)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.weight(1f)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                color = Color.White,
+                fontWeight = if (selected || isFocused) FontWeight.Bold else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (badge.isNotBlank()) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color.White.copy(alpha = 0.14f))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = badge,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White.copy(alpha = 0.9f),
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+        if (selected) {
+            Icon(
+                imageVector = Icons.Default.Check,
+                contentDescription = null,
+                tint = if (isFocused) Color.White else WaveStreamColors.Accent,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+    }
+}
+
+/**
+ * Pulsante compatto "Video Pro" nella barra controlli.
+ */
+@Composable
+private fun ModernVideoProButton(
+    videoConfig: WaveVideoConfig,
+    onClick: () -> Unit
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isFocused by interactionSource.collectIsFocusedAsState()
+    val hasActiveFeature = videoConfig.afrMode != AfrMode.OFF ||
+        videoConfig.statsForNerdsEnabled ||
+        videoConfig.decoderMode != VideoDecoderMode.AUTO
+
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(20.dp))
+            .background(
+                when {
+                    isFocused -> WaveStreamColors.Accent
+                    hasActiveFeature -> WaveStreamColors.Accent.copy(alpha = 0.25f)
+                    else -> Color.White.copy(alpha = 0.1f)
+                }
+            )
+            .border(
+                width = if (isFocused) 2.dp else 1.dp,
+                color = if (isFocused) Color.White else if (hasActiveFeature) WaveStreamColors.Accent.copy(alpha = 0.7f) else Color.White.copy(alpha = 0.18f),
+                shape = RoundedCornerShape(20.dp)
+            )
+            .focusable(interactionSource = interactionSource)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = Icons.Default.Tune,
+            contentDescription = "Video Pro",
+            tint = Color.White,
+            modifier = Modifier.size(18.dp)
+        )
+        Text(
+            text = if (videoConfig.afrMode != AfrMode.OFF) "AFR" else "Video",
+            style = MaterialTheme.typography.labelLarge,
+            color = Color.White,
+            fontWeight = FontWeight.SemiBold
+        )
+    }
+}
+
+/**
+ * Dialog "Video Pro" per WavePlayerEngine:
+ * - Formato Schermo (istantaneo)
+ * - Auto Frame Rate (AFR)
+ * - Stats for Nerds (HUD telemetrico)
+ * - Profilo Buffer
+ * - Decoder Video (HW / 4K Tunneling / SW)
+ */
+@Composable
+private fun VideoProDialog(
+    config: WaveVideoConfig,
+    onConfigChange: (WaveVideoConfig) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val rootFocusRequester = remember { FocusRequester() }
+    val firstControlFocusRequester = remember { FocusRequester() }
+    val scrollState = rememberScrollState()
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            dismissOnBackPress = true,
+            dismissOnClickOutside = true
+        )
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.72f))
+                .focusRequester(rootFocusRequester)
+                .focusable()
+                .onPreviewKeyEvent { event ->
+                    if (event.type == KeyEventType.KeyDown &&
+                        (event.key == Key.Back || event.key == Key.Escape)
+                    ) {
+                        onDismiss()
+                        true
+                    } else {
+                        false
+                    }
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            GlassSurface(
+                shape = RoundedCornerShape(20.dp),
+                fill = GlassTokens.SurfaceFillStrong,
+                stroke = GlassTokens.StrokeGradient,
+                strokeWidth = 1.dp,
+                modifier = Modifier
+                    .width(560.dp)
+                    .heightIn(max = 620.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(scrollState)
+                        .padding(22.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Tune,
+                            contentDescription = null,
+                            tint = WaveStreamColors.Accent,
+                            modifier = Modifier.size(24.dp)
+                        )
+                        Text(
+                            text = "Video Pro",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    // 0. Motore Player (Dual Engine: Media3 Pro / libmpv)
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Motore Player",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            PlayerBackend.entries.forEach { backend ->
+                                AudioProChip(
+                                    label = backend.label,
+                                    selected = config.backend == backend,
+                                    onClick = { onConfigChange(config.copy(backend = backend)) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                        Text(
+                            text = config.backend.description,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.65f)
+                        )
+                    }
+
+                    // 1. Formato schermo (istantaneo)
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Formato Schermo",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            VideoResizeMode.entries.forEachIndexed { idx, mode ->
+                                AudioProChip(
+                                    label = mode.label,
+                                    selected = config.resizeMode == mode,
+                                    onClick = { onConfigChange(config.copy(resizeMode = mode)) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .then(
+                                            if (idx == 0) Modifier.focusRequester(firstControlFocusRequester)
+                                            else Modifier
+                                        )
+                                )
+                            }
+                        }
+                    }
+
+                    // 2. Auto Frame Rate (AFR)
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Auto Frame Rate (HDMI)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            AfrMode.entries.forEach { mode ->
+                                AudioProChip(
+                                    label = mode.label,
+                                    selected = config.afrMode == mode,
+                                    onClick = { onConfigChange(config.copy(afrMode = mode)) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                        Text(
+                            text = config.afrMode.description,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.65f)
+                        )
+                    }
+
+                    // 3. Stats for Nerds
+                    AudioProOptionRow(
+                        title = "Stats for Nerds",
+                        badge = if (config.statsForNerdsEnabled) "ON" else "OFF",
+                        selected = config.statsForNerdsEnabled,
+                        onClick = {
+                            onConfigChange(config.copy(statsForNerdsEnabled = !config.statsForNerdsEnabled))
+                        }
+                    )
+
+                    // 4. Profilo Buffer
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Profilo Buffer",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            BufferProfile.entries.forEach { profile ->
+                                AudioProChip(
+                                    label = profile.label,
+                                    selected = config.bufferProfile == profile,
+                                    onClick = { onConfigChange(config.copy(bufferProfile = profile)) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                        Text(
+                            text = config.bufferProfile.description,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.65f)
+                        )
+                    }
+
+                    // 5. Decoder Video
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Decoder Video",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            VideoDecoderMode.entries.forEach { mode ->
+                                AudioProChip(
+                                    label = mode.label,
+                                    selected = config.decoderMode == mode,
+                                    onClick = { onConfigChange(config.copy(decoderMode = mode)) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                        Text(
+                            text = config.decoderMode.description,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.65f)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        repeat(15) {
+            delay(50)
+            val attached = runCatching { rootFocusRequester.requestFocus() }.isSuccess
+            if (attached) {
+                delay(30)
+                runCatching { firstControlFocusRequester.requestFocus() }
+                return@LaunchedEffect
+            }
+        }
+    }
+}
+
+/**
+ * HUD telemetrico semi-trasparente (non focusabile) mostrato in alto a sinistra.
+ */
+@Composable
+private fun StatsForNerdsOverlay(
+    stats: PlayerStatsSnapshot,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color.Black.copy(alpha = 0.72f))
+            .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(12.dp))
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        Text(
+            text = "WAVE ENGINE · STATS",
+            style = MaterialTheme.typography.labelSmall,
+            color = WaveStreamColors.Accent,
+            fontWeight = FontWeight.Bold
+        )
+        val fpsText = if (stats.videoFps > 0f) String.format("%.3f fps", stats.videoFps) else "-"
+        val hzText = if (stats.displayHz > 0f) String.format("%.2f Hz", stats.displayHz) else "-"
+        StatsLine(
+            "Video",
+            listOf(stats.videoCodec, stats.resolution, "$fpsText / $hzText")
+                .filter { it.isNotBlank() }
+                .joinToString(" · ")
+        )
+        if (stats.videoDecoder.isNotBlank()) {
+            val tunnel = if (stats.tunnelingEnabled) " [Tunnel]" else ""
+            StatsLine("Dec V", "${stats.videoDecoder}$tunnel")
+        }
+        StatsLine("Dropped", "${stats.droppedFrames}")
+        if (stats.audioSummary.isNotBlank()) {
+            StatsLine("Audio", stats.audioSummary)
+        }
+        if (stats.audioDecoder.isNotBlank()) {
+            StatsLine("Dec A", stats.audioDecoder)
+        }
+        val bitrateText = if (stats.bitrateMbps > 0f) String.format("%.1f Mbps", stats.bitrateMbps) else "-"
+        val bufText = String.format("%.1fs", stats.bufferSeconds)
+        StatsLine("Rete/Buf", "$bitrateText · $bufText (${stats.bufferProfileLabel})")
+    }
+}
+
+@Composable
+private fun StatsLine(label: String, value: String) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = "$label:",
+            style = MaterialTheme.typography.labelSmall,
+            color = Color.White.copy(alpha = 0.6f),
+            modifier = Modifier.width(64.dp)
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelSmall,
+            color = Color.White.copy(alpha = 0.95f),
+            fontWeight = FontWeight.Medium
+        )
+    }
+}
+
+/**
+ * Dialog "Sottotitoli Pro": dimensione testo (incl. Proiettore), stile/contrasto,
+ * posizione verticale, selezione tracce incorporate / disattivazione e ricerca OpenSubtitles.
+ */
+@Composable
+private fun SubtitlesProDialog(
+    config: WaveSubtitleConfig,
+    tracks: List<SubtitleTrackOption>,
+    disabled: Boolean,
+    onConfigChange: (WaveSubtitleConfig) -> Unit,
+    onTrackSelect: (SubtitleTrackOption?) -> Unit,
+    onSearchOnline: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val rootFocusRequester = remember { FocusRequester() }
+    val firstControlFocusRequester = remember { FocusRequester() }
+    val scrollState = rememberScrollState()
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            dismissOnBackPress = true,
+            dismissOnClickOutside = true
+        )
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.72f))
+                .focusRequester(rootFocusRequester)
+                .focusable()
+                .onPreviewKeyEvent { event ->
+                    if (event.type == KeyEventType.KeyDown &&
+                        (event.key == Key.Back || event.key == Key.Escape)
+                    ) {
+                        onDismiss()
+                        true
+                    } else {
+                        false
+                    }
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            GlassSurface(
+                shape = RoundedCornerShape(20.dp),
+                fill = GlassTokens.SurfaceFillStrong,
+                stroke = GlassTokens.StrokeGradient,
+                strokeWidth = 1.dp,
+                modifier = Modifier
+                    .width(580.dp)
+                    .heightIn(max = 620.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(scrollState)
+                        .padding(22.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Subtitles,
+                            contentDescription = null,
+                            tint = WaveStreamColors.Accent,
+                            modifier = Modifier.size(24.dp)
+                        )
+                        Text(
+                            text = "Sottotitoli Pro",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    // 1. Dimensione testo
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Dimensione Testo",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            SubtitleTextSize.entries.forEachIndexed { idx, size ->
+                                AudioProChip(
+                                    label = size.label,
+                                    selected = config.textSize == size,
+                                    onClick = { onConfigChange(config.copy(textSize = size)) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .then(
+                                            if (idx == 0) Modifier.focusRequester(firstControlFocusRequester)
+                                            else Modifier
+                                        )
+                                )
+                            }
+                        }
+                    }
+
+                    // 2. Stile & Contrasto
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Stile & Contrasto",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            SubtitleStylePreset.entries.take(2).forEach { preset ->
+                                AudioProChip(
+                                    label = preset.label,
+                                    selected = config.stylePreset == preset,
+                                    onClick = { onConfigChange(config.copy(stylePreset = preset)) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            SubtitleStylePreset.entries.drop(2).forEach { preset ->
+                                AudioProChip(
+                                    label = preset.label,
+                                    selected = config.stylePreset == preset,
+                                    onClick = { onConfigChange(config.copy(stylePreset = preset)) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+
+                    // 3. Posizione verticale
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Posizione Verticale",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            SubtitlePosition.entries.forEach { pos ->
+                                AudioProChip(
+                                    label = pos.label,
+                                    selected = config.position == pos,
+                                    onClick = { onConfigChange(config.copy(position = pos)) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+
+                    // 4. Tracce sottotitoli nel video
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Tracce nel video",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        AudioProOptionRow(
+                            title = "Disattivati",
+                            badge = "OFF",
+                            selected = disabled || tracks.none { it.isSelected },
+                            onClick = { onTrackSelect(null) }
+                        )
+                        tracks.forEach { track ->
+                            AudioProOptionRow(
+                                title = track.label,
+                                badge = track.language.uppercase(),
+                                selected = !disabled && track.isSelected,
+                                onClick = { onTrackSelect(track) }
+                            )
+                        }
+                    }
+
+                    // 5. Ricerca online (OpenSubtitles)
+                    AudioProOptionRow(
+                        title = "Cerca sottotitoli online",
+                        badge = "OpenSubtitles",
+                        selected = false,
+                        onClick = onSearchOnline
+                    )
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        repeat(15) {
+            delay(50)
+            val attached = runCatching { rootFocusRequester.requestFocus() }.isSuccess
+            if (attached) {
+                delay(30)
+                runCatching { firstControlFocusRequester.requestFocus() }
                 return@LaunchedEffect
             }
         }

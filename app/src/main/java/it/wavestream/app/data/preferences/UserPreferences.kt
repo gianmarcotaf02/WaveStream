@@ -7,6 +7,19 @@ import androidx.datastore.preferences.preferencesDataStore
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import dagger.hilt.android.qualifiers.ApplicationContext
+import it.wavestream.app.player.engine.AfrMode
+import it.wavestream.app.player.engine.AudioOutputMode
+import it.wavestream.app.player.engine.AudioPreset
+import it.wavestream.app.player.engine.BufferProfile
+import it.wavestream.app.player.engine.PlayerBackend
+import it.wavestream.app.player.engine.SubtitlePosition
+import it.wavestream.app.player.engine.SubtitleStylePreset
+import it.wavestream.app.player.engine.SubtitleTextSize
+import it.wavestream.app.player.engine.VideoDecoderMode
+import it.wavestream.app.player.engine.VideoResizeMode
+import it.wavestream.app.player.engine.WaveAudioConfig
+import it.wavestream.app.player.engine.WaveSubtitleConfig
+import it.wavestream.app.player.engine.WaveVideoConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -84,7 +97,19 @@ class UserPreferences @Inject constructor(
         private val SEEK_FORWARD_SECONDS = intPreferencesKey("seek_forward_seconds")
         private val SEEK_BACKWARD_SECONDS = intPreferencesKey("seek_backward_seconds")
         private val RESUME_THRESHOLD_PERCENT = intPreferencesKey("resume_threshold_percent")
-        private val PLAYER_VOLUME_LEVEL = intPreferencesKey("player_volume_level") // 0-100, default 70 (reduces loud streams)
+        private val PLAYER_VOLUME_LEVEL = intPreferencesKey("player_volume_level") // 0-200, default 100
+        private val PLAYER_AUDIO_PRESET = stringPreferencesKey("player_audio_preset")
+        private val PLAYER_AUDIO_OUTPUT_MODE = stringPreferencesKey("player_audio_output_mode")
+        private val PLAYER_AUDIO_DELAY_MS = intPreferencesKey("player_audio_delay_ms")
+        private val PLAYER_AFR_MODE = stringPreferencesKey("player_afr_mode")
+        private val PLAYER_BUFFER_PROFILE = stringPreferencesKey("player_buffer_profile")
+        private val PLAYER_VIDEO_DECODER_MODE = stringPreferencesKey("player_video_decoder_mode")
+        private val PLAYER_RESIZE_MODE = stringPreferencesKey("player_resize_mode")
+        private val PLAYER_STATS_FOR_NERDS = booleanPreferencesKey("player_stats_for_nerds")
+        private val PLAYER_BACKEND = stringPreferencesKey("player_backend")
+        private val PLAYER_SUBTITLE_SIZE = stringPreferencesKey("player_subtitle_size")
+        private val PLAYER_SUBTITLE_STYLE = stringPreferencesKey("player_subtitle_style")
+        private val PLAYER_SUBTITLE_POSITION = stringPreferencesKey("player_subtitle_position")
         
         // EPG
         private val EPG_AUTO_UPDATE = booleanPreferencesKey("epg_auto_update")
@@ -497,17 +522,80 @@ class UserPreferences @Inject constructor(
         return dataStore.data.map { it[SEEK_BACKWARD_SECONDS] ?: 10 }
     }
     
-    // Player Volume Level (0-100, default 70 = 70% to reduce loud streams)
+    // Player Volume Level (0-200, default 100 = 100%; >100% attiva boost DSP soft-limited)
     suspend fun setPlayerVolumeLevel(level: Int) {
-        dataStore.edit { it[PLAYER_VOLUME_LEVEL] = level.coerceIn(0, 100) }
+        dataStore.edit { it[PLAYER_VOLUME_LEVEL] = level.coerceIn(0, WaveAudioConfig.MAX_VOLUME_PERCENT) }
     }
     
     suspend fun getPlayerVolumeLevel(): Int {
-        return dataStore.data.first()[PLAYER_VOLUME_LEVEL] ?: 70 // Default 70%
+        return (dataStore.data.first()[PLAYER_VOLUME_LEVEL] ?: 100)
+            .coerceIn(0, WaveAudioConfig.MAX_VOLUME_PERCENT)
     }
     
     fun getPlayerVolumeLevelFlow(): Flow<Int> {
-        return dataStore.data.map { it[PLAYER_VOLUME_LEVEL] ?: 70 }
+        return dataStore.data.map {
+            (it[PLAYER_VOLUME_LEVEL] ?: 100).coerceIn(0, WaveAudioConfig.MAX_VOLUME_PERCENT)
+        }
+    }
+
+    suspend fun getWaveAudioConfig(): WaveAudioConfig {
+        val prefs = dataStore.data.first()
+        return WaveAudioConfig(
+            volumePercent = (prefs[PLAYER_VOLUME_LEVEL] ?: 100),
+            preset = AudioPreset.fromName(prefs[PLAYER_AUDIO_PRESET]),
+            outputMode = AudioOutputMode.fromName(prefs[PLAYER_AUDIO_OUTPUT_MODE]),
+            audioDelayMs = prefs[PLAYER_AUDIO_DELAY_MS] ?: 0
+        ).normalized()
+    }
+
+    suspend fun saveWaveAudioConfig(config: WaveAudioConfig) {
+        val normalized = config.normalized()
+        dataStore.edit { prefs ->
+            prefs[PLAYER_VOLUME_LEVEL] = normalized.volumePercent
+            prefs[PLAYER_AUDIO_PRESET] = normalized.preset.name
+            prefs[PLAYER_AUDIO_OUTPUT_MODE] = normalized.outputMode.name
+            prefs[PLAYER_AUDIO_DELAY_MS] = normalized.audioDelayMs
+        }
+    }
+
+    suspend fun getWaveVideoConfig(): WaveVideoConfig {
+        val prefs = dataStore.data.first()
+        return WaveVideoConfig(
+            backend = PlayerBackend.fromName(prefs[PLAYER_BACKEND]),
+            afrMode = AfrMode.fromName(prefs[PLAYER_AFR_MODE]),
+            bufferProfile = BufferProfile.fromName(prefs[PLAYER_BUFFER_PROFILE]),
+            decoderMode = VideoDecoderMode.fromName(prefs[PLAYER_VIDEO_DECODER_MODE]),
+            resizeMode = VideoResizeMode.fromName(prefs[PLAYER_RESIZE_MODE]),
+            statsForNerdsEnabled = prefs[PLAYER_STATS_FOR_NERDS] ?: false
+        )
+    }
+
+    suspend fun saveWaveVideoConfig(config: WaveVideoConfig) {
+        dataStore.edit { prefs ->
+            prefs[PLAYER_BACKEND] = config.backend.name
+            prefs[PLAYER_AFR_MODE] = config.afrMode.name
+            prefs[PLAYER_BUFFER_PROFILE] = config.bufferProfile.name
+            prefs[PLAYER_VIDEO_DECODER_MODE] = config.decoderMode.name
+            prefs[PLAYER_RESIZE_MODE] = config.resizeMode.name
+            prefs[PLAYER_STATS_FOR_NERDS] = config.statsForNerdsEnabled
+        }
+    }
+
+    suspend fun getWaveSubtitleConfig(): WaveSubtitleConfig {
+        val prefs = dataStore.data.first()
+        return WaveSubtitleConfig(
+            textSize = SubtitleTextSize.fromName(prefs[PLAYER_SUBTITLE_SIZE]),
+            stylePreset = SubtitleStylePreset.fromName(prefs[PLAYER_SUBTITLE_STYLE]),
+            position = SubtitlePosition.fromName(prefs[PLAYER_SUBTITLE_POSITION])
+        )
+    }
+
+    suspend fun saveWaveSubtitleConfig(config: WaveSubtitleConfig) {
+        dataStore.edit { prefs ->
+            prefs[PLAYER_SUBTITLE_SIZE] = config.textSize.name
+            prefs[PLAYER_SUBTITLE_STYLE] = config.stylePreset.name
+            prefs[PLAYER_SUBTITLE_POSITION] = config.position.name
+        }
     }
     
     // EPG settings

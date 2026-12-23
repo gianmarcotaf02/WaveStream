@@ -22,6 +22,8 @@
 
 # Media3 ExoPlayer
 -keep class androidx.media3.** { *; }
+-keep class org.jellyfin.media3.** { *; }
+-keep class dev.jdtech.mpv.** { *; }
 
 # Coroutines
 -keepclassmembers class kotlinx.coroutines.** { volatile <fields>; }

@@ -41,14 +41,14 @@ val openSubtitlesApiKey: String = (
 
 android {
     namespace = "it.wavestream.app"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "it.wavestream.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 49
-        versionName = "1.1.24"
+        versionCode = 50
+        versionName = "1.1.25"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -159,6 +159,8 @@ dependencies {
     implementation(libs.androidx.media3.ui.leanback)
     implementation(libs.androidx.media3.session)
     implementation(libs.androidx.media3.datasource.okhttp)
+    implementation(libs.jellyfin.media3.ffmpeg.decoder)
+    implementation(libs.dev.jdtech.libmpv)
 
     // Room
     implementation(libs.androidx.room.runtime)

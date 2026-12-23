@@ -8,7 +8,9 @@ leanback = "1.0.0"
 leanbackPaging = "1.1.0-alpha11"
 leanbackPreference = "1.0.0"
 exoplayer = "2.19.1"
-media3 = "1.4.1"
+media3 = "1.5.0"
+jellyfinFfmpegDecoder = "1.5.0+1"
+libmpv = "0.5.1"
 room = "2.7.1"
 retrofit = "2.9.0"
 okhttp = "4.12.0"
@@ -56,6 +58,8 @@ androidx-media3-ui = { group = "androidx.media3", name = "media3-ui", version.re
 androidx-media3-ui-leanback = { group = "androidx.media3", name = "media3-ui-leanback", version.ref = "media3" }
 androidx-media3-datasource-okhttp = { group = "androidx.media3", name = "media3-datasource-okhttp", version.ref = "media3" }
 androidx-media3-session = { group = "androidx.media3", name = "media3-session", version.ref = "media3" }
+jellyfin-media3-ffmpeg-decoder = { group = "org.jellyfin.media3", name = "media3-ffmpeg-decoder", version.ref = "jellyfinFfmpegDecoder" }
+dev-jdtech-libmpv = { group = "dev.jdtech.mpv", name = "libmpv", version.ref = "libmpv" }
 
 # Room Database
 androidx-room-runtime = { group = "androidx.room", name = "room-runtime", version.ref = "room" }
